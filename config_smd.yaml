@@ -1,0 +1,104 @@
+seed: 42
+
+sampling_sec: 10
+window_len: 12
+window_stride: 6
+
+train_days: 2
+val_days: 1
+test_days: 2
+
+vnf_count: 5
+
+metric_names:
+  - metric_0
+  - metric_1
+  - metric_2
+  - metric_3
+  - metric_4
+  - metric_5
+  - metric_6
+  - metric_7
+  - metric_8
+  - metric_9
+  - metric_10
+  - metric_11
+  - metric_12
+  - metric_13
+  - metric_14
+  - metric_15
+  - metric_16
+  - metric_17
+  - metric_18
+  - metric_19
+  - metric_20
+  - metric_21
+  - metric_22
+  - metric_23
+  - metric_24
+  - metric_25
+  - metric_26
+  - metric_27
+  - metric_28
+  - metric_29
+  - metric_30
+  - metric_31
+  - metric_32
+  - metric_33
+  - metric_34
+  - metric_35
+  - metric_36
+  - metric_37
+
+model:
+  tcn_hidden: 64
+  tcn_levels: 3
+  kernel_size: 3
+  dropout: 0.2
+
+train:
+  batch_size: 64
+  loss: mse
+  learning_rate: 0.001
+  weight_decay: 0.0
+  early_stop_patience: 5
+  epochs: 50
+
+threshold:
+  rolling_window_hours: 6
+  quantile_q: 0.85
+  warm_start_from_val: false
+
+explain:
+  topk_metrics: 3
+  topk_times: 3
+
+baseline:
+  robust_zscore: true
+  sigma_z: 3.0
+
+  iforest:
+    n_estimators: 100
+    contamination: 0.05
+    random_state: 42
+
+  lstm_ae:
+    hidden_size: 64
+    num_layers: 1
+    dropout: 0.0
+    batch_size: 256
+    lr: 0.001
+    epochs: 15
+    seq_len: 12
+    device: cpu
+
+  tranad:
+    ff_dim: 128
+    n_heads: 1
+    n_layers: 2
+    dropout: 0.1
+    batch_size: 256
+    lr: 0.001
+    epochs: 15
+    seq_len: 12
+    device: cpu

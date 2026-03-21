@@ -10,6 +10,8 @@ import torch.nn as nn
 from sklearn.ensemble import IsolationForest
 from tqdm import tqdm
 
+from models_tranad import TranADWindow
+
 from utils import load_config, ensure_dir, split_mask_by_days
 
 
@@ -186,6 +188,106 @@ class LSTMAE(nn.Module):
         out, _ = self.dec(z)
         return self.proj(out)
 
+def train_tranad_window(
+    x_train_std: np.ndarray,
+    seq_len: int,
+    ff_dim: int,
+    n_heads: int,
+    n_layers: int,
+    dropout: float,
+    batch_size: int,
+    lr: float,
+    epochs: int,
+    device: str,
+) -> TranADWindow:
+    device = infer_device(device)
+    model = TranADWindow(
+        input_dim=x_train_std.shape[1],
+        seq_len=seq_len,
+        ff_dim=ff_dim,
+        n_heads=n_heads,
+        n_layers=n_layers,
+        dropout=dropout,
+    ).to(device)
+
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    loss_fn = nn.L1Loss(reduction='mean')
+
+    n = len(x_train_std)
+    if n < seq_len:
+        return model
+
+    idx = np.arange(seq_len - 1, n)
+
+    def batch_iter():
+        perm = np.random.permutation(len(idx))
+        for s in range(0, len(perm), batch_size):
+            b = perm[s:s + batch_size]
+            ends = idx[b]
+            xs = []
+            for e in ends:
+                st = e - seq_len + 1
+                xs.append(x_train_std[st:e + 1])   # (T, D)
+            xb = torch.from_numpy(np.stack(xs, axis=0)).float()  # (B, T, D)
+            yield xb
+
+    model.train()
+    for _ in range(epochs):
+        for xb in batch_iter():
+            xb = xb.to(device)
+            xhat = model(xb)   # (B, T, D)
+            loss = loss_fn(xhat, xb)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+    return model
+
+
+@torch.no_grad()
+def tranad_window_df(
+    model: TranADWindow,
+    x_eval_std: np.ndarray,
+    window_len: int,
+    stride: int,
+    metric_names: List[str],
+    topk_m: int,
+    topk_t: int,
+    device: str,
+) -> pd.DataFrame:
+    device = infer_device(device)
+    model.eval()
+    ends = window_ends(len(x_eval_std), window_len, stride)
+    if len(ends) == 0:
+        return pd.DataFrame(columns=['end_pos', 'score', 'topk_metrics', 'topk_times'])
+
+    scores: List[float] = []
+    topk_metrics_list: List[str] = []
+    topk_times_list: List[str] = []
+
+    for end in tqdm(ends, desc='tranad scoring', leave=False):
+        start = end - window_len + 1
+        w = x_eval_std[start:end + 1].astype(np.float32)             # (T, D)
+        xb = torch.from_numpy(w).unsqueeze(0).to(device)             # (1, T, D)
+        xhat = model(xb).squeeze(0).detach().cpu().numpy()           # (T, D)
+
+        err = np.abs(w - xhat)
+        scores.append(float(err.mean()))
+
+        c_metric = err.mean(axis=0)
+        top_m_idx = np.argsort(-c_metric)[:topk_m]
+        topk_metrics_list.append(topk_join(metric_names, top_m_idx))
+
+        c_time = err.mean(axis=1)
+        top_t_idx = np.argsort(-c_time)[:topk_t]
+        topk_times_list.append(topk_offsets(top_t_idx))
+
+    return pd.DataFrame({
+        'end_pos': ends,
+        'score': scores,
+        'topk_metrics': topk_metrics_list,
+        'topk_times': topk_times_list,
+    })
 
 def infer_device(device: str) -> str:
     if device == 'auto':
@@ -329,7 +431,7 @@ def main():
     ap.add_argument('--metrics_csv', default='data/metrics.csv')
     ap.add_argument('--out_dir', default='outputs')
     ap.add_argument('--device', default='auto', help='auto|cpu|cuda (for LSTM-AE)')
-    ap.add_argument('--run', default='all', choices=['all', '3sigma', 'iforest', 'lstm_ae'])
+    ap.add_argument('--run', default='all', choices=['all', '3sigma', 'iforest', 'lstm_ae', 'tranad'])
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -353,6 +455,7 @@ def main():
     sigma_z = float(bcfg.get('sigma_z', 3.0))
     iforest_params = (bcfg.get('iforest', {}) or {})
     lstm_cfg = (bcfg.get('lstm_ae', {}) or {})
+    tranad_cfg = (bcfg.get('tranad', {}) or {})
 
     hidden_size = int(lstm_cfg.get('hidden_size', 64))
     num_layers = int(lstm_cfg.get('num_layers', 1))
@@ -363,11 +466,22 @@ def main():
     seq_len = int(lstm_cfg.get('seq_len', window_len))
     device = str(lstm_cfg.get('device', args.device))
 
+    tranad_ff_dim = int(tranad_cfg.get('ff_dim', 128))
+    tranad_heads = int(tranad_cfg.get('n_heads', 1))
+    tranad_layers = int(tranad_cfg.get('n_layers', 2))
+    tranad_dropout = float(tranad_cfg.get('dropout', 0.1))
+    tranad_batch_size = int(tranad_cfg.get('batch_size', 256))
+    tranad_lr = float(tranad_cfg.get('lr', 1e-3))
+    tranad_epochs = int(tranad_cfg.get('epochs', 15))
+    tranad_seq_len = int(tranad_cfg.get('seq_len', window_len))
+    tranad_device = str(tranad_cfg.get('device', args.device))
+
     df = pd.read_csv(args.metrics_csv, parse_dates=['timestamp'])
 
     all_3s = []
     all_if = []
     all_la = []
+    all_tr = []
 
     for vnf_id in range(1, int(cfg['vnf_count']) + 1):
         df_i = df[df['vnf_id'] == vnf_id].sort_values('timestamp').reset_index(drop=True)
@@ -530,7 +644,65 @@ def main():
             )
             all_la.append(alarms_la)
 
-    out_dir = Path(args.out_dir)
+        # ---------------- TranAD ----------------
+        if args.run in ('all', 'tranad'):
+            model_tr = train_tranad_window(
+                x_train_std=x_train_std,
+                seq_len=tranad_seq_len,
+                ff_dim=tranad_ff_dim,
+                n_heads=tranad_heads,
+                n_layers=tranad_layers,
+                dropout=tranad_dropout,
+                batch_size=tranad_batch_size,
+                lr=tranad_lr,
+                epochs=tranad_epochs,
+                device=tranad_device,
+            )
+
+            val_tr_df = tranad_window_df(
+                model=model_tr,
+                x_eval_std=x_val_std,
+                window_len=window_len,
+                stride=stride,
+                metric_names=metric_names,
+                topk_m=topk_m,
+                topk_t=topk_t,
+                device=tranad_device,
+            )
+            test_tr_df = tranad_window_df(
+                model=model_tr,
+                x_eval_std=x_test_std,
+                window_len=window_len,
+                stride=stride,
+                metric_names=metric_names,
+                topk_m=topk_m,
+                topk_t=topk_t,
+                device=tranad_device,
+            )
+            out_dir = Path(args.out_dir)
+            # 保存 window scores
+            p_val = out_dir / 'scores_tranad_val_vnf{vnf_id}.csv'
+            p_test = out_dir / 'scores_tranad_test_vnf{vnf_id}.csv'
+
+            val_tr_df.to_csv(p_val, index=False)
+            test_tr_df.to_csv(p_test, index=False)
+
+            print(f'Wrote: {p_val}')
+            print(f'Wrote: {p_test}')
+
+            hist_seed = val_tr_df['score'].to_list() if (warm_start and len(val_tr_df) > 0) else []
+            alarms_tr = run_online_threshold(
+                scores_df=test_tr_df,
+                ts_series=ts_test,
+                vnf_id=vnf_id,
+                hist_seed=hist_seed,
+                W=W,
+                q=q,
+                sampling_sec=sampling_sec,
+                stride=stride,
+            )
+            all_tr.append(alarms_tr)
+
     if args.run in ('all', '3sigma'):
         alarms_3s = pd.concat(all_3s, ignore_index=True) if len(all_3s) else pd.DataFrame()
         p = out_dir / 'alarms_3sigma.csv'
@@ -547,6 +719,12 @@ def main():
         alarms_la = pd.concat(all_la, ignore_index=True) if len(all_la) else pd.DataFrame()
         p = out_dir / 'alarms_lstm_ae.csv'
         alarms_la.to_csv(p, index=False)
+        print(f'Wrote: {p}')
+
+    if args.run in ('all', 'tranad'):
+        alarms_tr = pd.concat(all_tr, ignore_index=True) if len(all_tr) else pd.DataFrame()
+        p = out_dir / 'alarms_tranad.csv'
+        alarms_tr.to_csv(p, index=False)
         print(f'Wrote: {p}')
 
 

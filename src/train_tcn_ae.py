@@ -57,6 +57,9 @@ def train_one_vnf(vnf_id: int, df: pd.DataFrame, cfg: Dict, out_dir: Path, devic
     train_mask, val_mask, _ = split_mask_by_days(len(df), sampling_sec, cfg['train_days'], cfg['val_days'], cfg['test_days'])
 
     x_train = x_all[train_mask]
+    if len(x_train) < window_len:
+        print(f"Skip VNF {vnf_id}: training split too short ({len(x_train)} rows).")
+        return
     x_val = x_all[val_mask]
 
     mu, sigma = fit_scaler(x_train)
@@ -161,6 +164,11 @@ def main():
 
     for vnf_id in range(1, int(cfg['vnf_count']) + 1):
         df_i = df[df['vnf_id'] == vnf_id].copy()
+
+        if len(df_i) == 0:
+            print(f"Skip VNF {vnf_id}: no rows found.")
+            continue
+
         train_one_vnf(vnf_id, df_i, cfg, out_dir, args.device)
 
     print(f"Models saved under: {args.out_dir}")
